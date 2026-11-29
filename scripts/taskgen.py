@@ -266,6 +266,123 @@ def _finish(out_dir: str, case: dict, task: str, files: list, emap: list,
                  "note": "材料缺口、无法推出的项与需人工确认项；不静默丢弃"},
                 "anomaly_report", files)
 
+    # ---- 去模板化 / humanize 后处理：只改自写脚手架句，逐字引文行一律不动 ----
+    _HUMANIZE_RULES = [
+        ("值得注意的是，", ""), ("值得注意的是", ""), ("综上所述，", ""),
+        ("总而言之，", ""), ("总的来说，", ""), ("首先，", ""), ("其次，", ""),
+        ("最后，", ""), ("此外，", ""), ("另一方面，", ""), ("显著提升", "提升"),
+        ("至关重要", "重要"), ("不可或缺", "必要"), ("深入探讨", "讨论"),
+        ("蓬勃发展", "发展"), ("日益", "逐步"), ("赋能", "支持"), ("助力", "帮助"),
+        ("Moreover, ", ""), ("Furthermore, ", ""), ("In conclusion, ", ""),
+        ("It is worth noting that ", ""), ("delve into", "examine"),
+        ("leverage", "use"), ("robust", "stable"), ("pivotal", "key"),
+        ("crucial", "key"), ("underscore", "show"), ("tapestry", "mix"),
+        ("landscape of", "field of"),
+    ]
+    anchor_re = re.compile(r"\(S\d+P\d+\)|（S\d+P\d+）")
+    style_edits = []
+    before_hits = after_hits = 0
+    lens_before: list[int] = []
+    lens_after: list[int] = []
+
+    def _hits(s):
+        return sum(s.count(a) for a, _b in _HUMANIZE_RULES)
+
+    def _prose(line):
+        s = line.strip()
+        if not s or s[0] in "#|>*" or s[0].isdigit():
+            return False
+        if anchor_re.search(s):
+            return False
+        return len(s) >= 12
+
+    PROSE = {"results.md", "discussion.md", "proposal.md", "intro.md",
+             "methods.md", "paper.md", "grant-narrative.md", "translation.md"}
+
+    def _merge_bullets(text):
+        out_lines: list[str] = []
+        buf: list[str] = []
+
+        def flush():
+            for i in range(0, len(buf), 3):
+                chunk = buf[i:i + 3]
+                if len(chunk) == 1:
+                    out_lines.append(chunk[0])
+                else:
+                    out_lines.append("；".join(c.rstrip("。；") for c in chunk) + "。")
+            buf.clear()
+
+        for ln in text.splitlines():
+            s = ln.strip()
+            if s.startswith("- ") and len(s) > 4:
+                buf.append(s[2:].strip())
+                continue
+            flush()
+            out_lines.append(ln)
+        flush()
+        return "\n".join(out_lines)
+
+    for f in files:
+        if not f["path"].endswith((".md", ".txt")):
+            continue
+        fp = os.path.join(out_dir, f["path"].replace("/", os.sep))
+        if not os.path.isfile(fp):
+            continue
+        src = open(fp, encoding="utf-8").read()
+        if os.path.basename(f["path"]) in PROSE:
+            src = _merge_bullets(src)
+        out_lines = []
+        for line in src.splitlines():
+            if not _prose(line):
+                out_lines.append(line)
+                continue
+            before_hits += _hits(line)
+            lens_before.extend(len(x) for x in re.split(r"[。！？.!?]", line) if len(x) > 4)
+            new = line
+            for a, b in _HUMANIZE_RULES:
+                if a in new:
+                    new = new.replace(a, b)
+                    style_edits.append({"file": f["path"], "removed": a,
+                                        "replaced_with": b or "（删除）"})
+            if new != line:
+                new = re.sub(r"^[\s　]*[，、]", "", new)
+                new = re.sub(r"[ \t]{2,}", " ", new)
+            after_hits += _hits(new)
+            lens_after.extend(len(x) for x in re.split(r"[。！？.!?]", new) if len(x) > 4)
+            out_lines.append(new)
+        open(fp, "w", encoding="utf-8", newline="\n").write("\n".join(out_lines) + "\n")
+    if files and before_hits:
+        f0 = next((f for f in files if f["path"].endswith(".md")), None)
+        if f0:
+            style_edits.append({"file": f0["path"], "removed": "（汇总）",
+                                "replaced_with": f"{before_hits} 处模板化措辞已处理"})
+
+    def _stat(v):
+        if not v:
+            return {"n": 0, "mean": 0.0, "stdev": 0.0}
+        m = sum(v) / len(v)
+        var = sum((x - m) ** 2 for x in v) / len(v)
+        return {"n": len(v), "mean": round(m, 1), "stdev": round(var ** 0.5, 1)}
+
+    style = {"banned_hits_before": before_hits, "banned_hits_after": after_hits,
+             "edits": style_edits[:40], "edit_count": len(style_edits),
+             "sentence_length_before": _stat(lens_before),
+             "sentence_length_after": _stat(lens_after),
+             "protected": "带段落锚点的逐字引文行不做任何改写"}
+    _write_json(out_dir, "style-report.json", style, "style_report", files)
+    _write(out_dir, "style-report.md",
+           "\n".join(["# 文风审查（去模板化）", "",
+                      f"- 处理前模板化措辞命中：{before_hits}",
+                      f"- 处理后命中：{after_hits}",
+                      f"- 句长（均值/标准差）：{_stat(lens_before)['mean']} / "
+                      f"{_stat(lens_before)['stdev']} → {_stat(lens_after)['mean']} / "
+                      f"{_stat(lens_after)['stdev']}",
+                      "- 逐字引文行（带段落锚点）不参与改写，保证可回查。", ""]),
+           "md", "style_report", files)
+    checks.append({"check_id": "style_de_templated",
+                   "status": "pass" if after_hits == 0 else "review",
+                   "detail": f"模板化措辞 {before_hits} → {after_hits} 处"})
+
     primary = [f["path"] for f in files if f.get("role") in ("deliverable", "primary")]
     patch = dict(patch)
     patch.setdefault("kind", task)
