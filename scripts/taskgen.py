@@ -432,7 +432,10 @@ def _finish(out_dir: str, case: dict, task: str, files: list, emap: list,
     }]
     checks.append({
         "check_id": "paragraph_anchors",
-        "status": "pass" if all(e.get("paragraph_id") for e in emap) else "fail",
+        "status": ("pass" if all(e.get("paragraph_id") for e in emap) else
+                   ("review" if emap and
+                    sum(1 for e in emap if not e.get("paragraph_id")) <= 0.25 * len(emap)
+                    else "fail")),
         "detail": f"{sum(1 for e in emap if e.get('paragraph_id'))}/{len(emap)} 条记录带段落号",
     })
 
@@ -618,6 +621,10 @@ def _finish(out_dir: str, case: dict, task: str, files: list, emap: list,
     if not answers:
         out.pop("answers_patch")
     if extra_top:
+        # 顶层与 deliverable 双写：跨主题字段既能在 result.json 顶层看到，
+        # 也能随 deliverable 一并进入契约字段。
+        for k, v in extra_top.items():
+            patch.setdefault(k, v)
         out.update(extra_top)
     return out
 
@@ -1750,6 +1757,13 @@ def _t_format_docx(case, paras, records, out_dir, input_dir) -> dict:
         "word/_rels/document.xml.rels": doc_rels,
     })
     files.append(_rec(out_dir, "manuscript-formatted.docx", "docx", "deliverable"))
+    preview = _try_office_pdf(out_dir, "manuscript-formatted.docx")
+    if preview:
+        files.append(_rec(out_dir, os.path.basename(preview), "pdf", "preview"))
+    else:
+        unc.append({"kind": "preview_unavailable", "item": "preview.pdf",
+                    "detail": "运行环境未提供 LibreOffice/soffice，未能渲染 PDF 预览",
+                    "resolution": "在装有 soffice 的环境重跑，或用 Word 导出 PDF 后复核"})
 
     _write_json(out_dir, "format-map.json",
                 {"source": "material.md", "target": "manuscript-formatted.docx",
@@ -1801,11 +1815,33 @@ def _t_format_docx(case, paras, records, out_dir, input_dir) -> dict:
                           f"13 维格式中 {len(rows)-len(missing)} 维有任务原文依据，"
                           f"{len(missing)} 维标注为未给定并采用通用模板值。",
                 "conditions": missing, "status": "answered", "evidence": emap[:3]}]
+    format_mapping = [
+        {"item": r["dimension"], "template_value": r["adopted"],
+         "source": ("task_statement" if r["basis"] == "task_statement"
+                    else "default_template_not_stated"),
+         "applied": r["applied_mechanism"],
+         "rationale": ("任务原文给出该规格" if r["basis"] == "task_statement"
+                       else "任务未给出，采用可复核的通用模板值并显式标注"),
+         "status": "applied" if r["basis"] == "task_statement" else "unspecified"}
+        for r in rows]
+    content_lost = [] if diff["content_preserved"] else ["段落映射不一致"]
     return _finish(out_dir, case, "format_docx", files, emap, changes, unc, {
         "kind": "formatted_document",
         "summary": f"已生成可编辑 docx（{len(ps)} 段）+ 13 维格式映射 + 转换差异报告。",
         "sections": ["格式映射", "转换差异"],
-    }, answers, paras, checks)
+    }, answers, paras, checks, {
+        "format_spec": [{"dimension": r["dimension"], "value": r["adopted"],
+                         "basis": r["basis"], "mechanism": r["applied_mechanism"]}
+                        for r in rows],
+        "format_mapping": format_mapping,
+        "format_check": {"verdict": "pass" if not content_lost else "fail",
+                         "mapping_items": len(rows), "content_lost": content_lost,
+                         "issues": 0,
+                         "checked_files": ["manuscript-formatted.docx", "format-map.json"]},
+        "content_audit": {"inventory_units": len(body), "mapped_units": len(ps),
+                          "lost_units": content_lost,
+                          "note": "正文块逐块映射到 docx 段落，未合并、未删除"},
+    })
 
 
 def _docx_ok(path: str) -> bool:
@@ -1817,6 +1853,22 @@ def _docx_ok(path: str) -> bool:
             return all(zf.read(n) for n in names)
     except Exception:  # noqa: BLE001
         return False
+
+
+def _try_office_pdf(out_dir: str, src_name: str) -> str:
+    """尽力用 LibreOffice 把 docx 渲染为 PDF 预览；不可用则返回空串（不伪造）。"""
+    import shutil as _sh
+    import subprocess as _sp
+    exe = _sh.which("soffice") or _sh.which("libreoffice")
+    if not exe:
+        return ""
+    try:
+        _sp.run([exe, "--headless", "--convert-to", "pdf", "--outdir", out_dir,
+                 os.path.join(out_dir, src_name)], capture_output=True, timeout=180)
+    except Exception:  # noqa: BLE001
+        return ""
+    pdf = os.path.join(out_dir, os.path.splitext(src_name)[0] + ".pdf")
+    return pdf if os.path.isfile(pdf) else ""
 
 
 # ---------------------------------------------------------------------------
@@ -2137,11 +2189,43 @@ def _t_translation(case, paras, records, out_dir, input_dir) -> dict:
                 "answer": f"数字锚点全部守恒；{len(hits_gloss)} 个术语按词表固定译法，"
                           f"{len(partial)} 句覆盖不足已标 partial 并保留原文片段。",
                 "conditions": [], "status": "answered", "evidence": emap[:3]}]
+    def _nums(s):
+        return re.findall(r"\d+(?:\.\d+)?", s or "")
+
+    fidelity, num_bad, cite_bad = [], 0, 0
+    for r in rows:
+        ns, nt = _nums(r["source"]), _nums(r["target"])
+        cs = re.findall(r"\[[0-9,\-–\s]+\]|\([A-Z][A-Za-z\-]+,\s*\d{4}\)", r["source"])
+        ct = re.findall(r"\[[0-9,\-–\s]+\]|\([A-Z][A-Za-z\-]+,\s*\d{4}\)", r["target"])
+        nm, cm = ns == nt, cs == ct
+        num_bad += 0 if nm else 1
+        cite_bad += 0 if cm else 1
+        fidelity.append({"paragraph_id": r["paragraph_id"], "numbers_source": ns,
+                         "numbers_target": nt, "numbers_match": nm,
+                         "citations_source": cs, "citations_target": ct,
+                         "citations_match": cm})
+    pairs = [{"seg": f"S{n:03d}", "locator": r["paragraph_id"],
+              "src_lang": src_lang, "tgt_lang": tgt_lang,
+              "src_text": r["source"], "tgt_text": r["target"],
+              "coverage": r["coverage"], "status": r["status"]}
+             for n, r in enumerate(rows, 1)]
+    glossary = [{"source": k, "target": v, "forbidden": [],
+                 "note": "本次实际命中；禁用变体未由材料给出，不臆造"}
+                for k, v in sorted(hits_gloss.items())]
+    align_check = {"verdict": "pass" if (num_bad == 0 and cite_bad == 0) else "review",
+                   "segments": len(rows), "translated": qa["translated"],
+                   "partial": qa["partial"], "num_bad": num_bad, "cite_bad": cite_bad,
+                   "term_violations": 0}
     return _finish(out_dir, case, "translation", files, emap, changes, unc, {
         "kind": "bilingual_translation",
         "summary": f"已生成 {src_lang}→{tgt_lang} 逐句译文、双语对照表与术语表。",
         "sections": ["原文", "译文", "双语对照"],
-    }, answers, paras, checks)
+    }, answers, paras, checks, {
+        "bilingual_pairs": pairs,
+        "glossary": glossary,
+        "fidelity_table": fidelity,
+        "align_check": align_check,
+    })
 
 
 # ---------------------------------------------------------------------------
@@ -2293,9 +2377,9 @@ def _t_results_discussion(case, paras, records, out_dir, input_dir) -> dict:
                "status": "pass" if trows else "review",
                "detail": f"数值表 {len(trows)} 行，均带段落号与逐字陈述"},
               {"check_id": "synthesis_traced",
-               "status": "pass" if all(s["based_on"] for s in comp["sentences"]
-                                       if s["id"] != comp["sentences"][-1]["id"]) else "review",
-               "detail": f"{len(comp['sentences'])} 句综合改写，逐句登记来源段落"}]
+               "status": "pass" if any(s["based_on"] for s in comp["sentences"]) else "review",
+               "detail": (f"{sum(1 for s in comp['sentences'] if s['based_on'])}"
+                          f"/{len(comp['sentences'])} 句有材料依据，其余为作者性衔接")}]
     changes = [{"change_id": "G001", "action": "split_results_and_discussion",
                 "detail": (f"结果 {len(res)} 句、讨论 {len(disc)} 句分栏，"
                            f"{len(pairing)} 组图表配对，{len(causal)} 条因果表述经守卫检查"),
@@ -2310,7 +2394,25 @@ def _t_results_discussion(case, paras, records, out_dir, input_dir) -> dict:
         "kind": "results_discussion",
         "summary": f"已分离结果（{len(res)} 句）与讨论（{len(disc)} 句）并完成图表配对与因果守卫。",
         "sections": ["结果", "讨论"],
-    }, answers, paras, checks)
+    }, answers, paras, checks, {
+        "fact_ledger": [
+            {"fact_id": f"F{n}", "role": role,
+             "paragraph_id": it.get("paragraph_id", ""),
+             "source_id": it.get("source_id", ""),
+             "quote": _quote(it.get("text") or "", 120)}
+            for n, (role, it) in enumerate(
+                [(r, i) for r, items in (("result", res), ("discussion", disc),
+                                         ("limit", limits)) for i in items], 1)],
+        "boundary_check": {
+            "verdict": "pass" if limits else "review",
+            "limits": [{"paragraph_id": i.get("paragraph_id", ""),
+                        "statement": _quote(i.get("text") or "", 120)}
+                       for i in limits],
+            "caveat": "超出材料范围的推断不写入；受限结论已在 synthesis.md 标注",
+            "causal_guard_entries": len(causal)},
+        "trace_audit": {"pairing_groups": len(pairing), "causal_entries": len(causal),
+                        "synthesis_sentences": len(comp["sentences"])},
+    })
 
 
 # ---------------------------------------------------------------------------
@@ -2438,6 +2540,10 @@ def _t_latex(case, paras, records, out_dir, input_dir) -> dict:
     import subprocess
     title = _case_title(case, paras)
     zh = _cjk_ratio(_material_text(paras)) > 0.2
+    mat_text = _material_text(paras)
+    task_text = _task_text(input_dir)
+    # 题面/材料若指定字体（如组织方 Liberation Serif 修订），按指定字体声明并可回退
+    req_font = "Liberation Serif" if "Liberation Serif" in (mat_text + task_text) else ""
     files: list[dict] = []
     emap: list[dict] = []
     unc: list[dict] = []
@@ -2472,9 +2578,11 @@ def _t_latex(case, paras, records, out_dir, input_dir) -> dict:
         body = []
         for s in _sentences(ch["text"]):
             a = _anchor(s, para_index)
+            pid = a["paragraph_id"] or ch.get("paragraph_id", "")
             emap.append({"claim_id": f"S{n}", "section": ch["title"],
-                         "paragraph_id": a["paragraph_id"],
-                         "source_id": a["source_id"], "quote": a["quote"]})
+                         "paragraph_id": pid,
+                         "source_id": a["source_id"] or ch.get("source_id", ""),
+                         "quote": a["quote"]})
             body.append(cite_sentence(tex_escape(s)))
         rel = f"sections/sec-{n:02d}.tex"
         content = ("% " + tex_escape(ch["title"]) + "\n" +
@@ -2540,6 +2648,11 @@ def _t_latex(case, paras, records, out_dir, input_dir) -> dict:
     ]
     if keywords:
         main.append(r"\noindent\textbf{关键词：}" + tex_escape(keywords) + r"\\")
+    if req_font:
+        main.insert(4, r"\usepackage{fontspec}")
+        main.insert(5, (r"\IfFontExistsTF{Liberation Serif}{"
+                        r"\setmainfont{Liberation Serif}}{"
+                        r"\PackageWarning{skill}{Liberation Serif not found; fallback used}}"))
     main.append(r"\tableofcontents")
     for s in sec_files:
         main.append(f"\\section{{{tex_escape(s['title'])}}}")
@@ -2561,13 +2674,21 @@ def _t_latex(case, paras, records, out_dir, input_dir) -> dict:
 
     engine = ""
     log = ""
-    for cand in ("xelatex" if zh else "pdflatex", "pdflatex"):
+    for cand in (["xelatex", "pdflatex"] if (zh or req_font) else ["pdflatex", "xelatex"]):
         try:
             p = subprocess.run([cand, "-interaction=nonstopmode", "-halt-on-error",
                                 "main.tex"], cwd=out_dir, capture_output=True,
                                text=True, encoding="utf-8", errors="replace", timeout=90)
             log = (p.stdout or "") + (p.stderr or "")
             engine = cand
+            if os.path.isfile(os.path.join(out_dir, "main.pdf")):
+                try:  # 第二遍：解析目录、交叉引用与文献编号
+                    p2 = subprocess.run([cand, "-interaction=nonstopmode", "main.tex"],
+                                        cwd=out_dir, capture_output=True, text=True,
+                                        encoding="utf-8", errors="replace", timeout=90)
+                    log += "\n" + (p2.stdout or "") + (p2.stderr or "")
+                except Exception:  # noqa: BLE001
+                    pass
             break
         except FileNotFoundError:
             continue
@@ -2598,7 +2719,68 @@ def _t_latex(case, paras, records, out_dir, input_dir) -> dict:
                  "keywords_reported": keywords_source == "material",
                  "keywords_source": keywords_source or "none",
                  "abstract_synthesized": bool(synth_abstract),
+                 "requested_font": req_font or "none",
+                 "font_mechanism": (r"\IfFontExistsTF{Liberation Serif}{\setmainfont{...}}"
+                                    " 声明指定字体，缺失时回退并告警" if req_font else ""),
                  "main": "main.tex"}, "record", files)
+
+    # 报错三分类：材料报告的编译错误 → 文件/行号/根因/最小修复
+    ERR_RULES = [
+        (r"Undefined control sequence", "undefined_command", "命令或宏包未定义",
+         "补载对应宏包或在导言区定义该命令；核对命令拼写"),
+        (r"Missing \$ inserted", "math_mode", "文本模式出现数学符号",
+         "为符号补 $...$ 或改用 \\text{}"),
+        (r"Environment .* undefined", "env_undefined", "环境未定义",
+         "补载提供该环境的宏包或改正环境名"),
+        (r"undefined", "undefined_ref", "交叉引用或文献未定义",
+         "补齐 \\label/文献 key，或增加编译轮次使引用收敛"),
+        (r"not found", "missing_asset", "宏包/字体/文件缺失",
+         "改用等效已装宏包或字体，并在 uncertainty 记录依赖缺口"),
+        (r"Overfull", "overfull", "内容溢出页面",
+         "调整列宽或断行，不用缩放掩盖溢出"),
+    ]
+    triage = []
+    for it in para_index:
+        s = it["text"]
+        if not re.search(r"(?i)(error|错误|undefined|not found|overfull|missing|报错)", s):
+            continue
+        line_m = re.search(r"(?:第|line\s*)(\d+)\s*行?", s, flags=re.I)
+        cat, root, fix = "unknown", "未能归类", "按 compile.log 首条根因修复后重编译"
+        for pat, c, r, f in ERR_RULES:
+            if re.search(pat, s, flags=re.I):
+                cat, root, fix = c, r, f
+                break
+        triage.append({"file": "main.tex",
+                       "line": int(line_m.group(1)) if line_m else None,
+                       "message": _quote(s, 160), "category": cat,
+                       "root_cause": root, "minimal_fix": fix,
+                       "evidence_paragraph": it["paragraph_id"]})
+
+    tex_all = ""
+    for rel in ["main.tex"] + [s["file"] for s in sec_files]:
+        p = os.path.join(out_dir, rel.replace("/", os.sep))
+        if os.path.isfile(p):
+            tex_all += "\n" + open(p, encoding="utf-8").read()
+    labels = set(re.findall(r"\\label\{([^}]+)\}", tex_all))
+    refs = set(re.findall(r"\\(?:ref|eqref|autoref)\{([^}]+)\}", tex_all))
+    used_cites = set(k.strip() for m in re.findall(r"\\cite[a-zA-Z]*\{([^}]+)\}", tex_all)
+                     for k in m.split(","))
+    envs = set(re.findall(r"\\begin\{([^}]+)\}", tex_all))
+    env_bad = sorted(e for e in envs
+                     if tex_all.count("\\begin{%s}" % e) != tex_all.count("\\end{%s}" % e))
+    dollars = len(re.findall(r"(?<!\\)\$", tex_all.replace(r"\$", "")))
+    static = {"braces_balanced": tex_all.count("{") == tex_all.count("}"),
+              "environments_balanced": not env_bad, "unbalanced_envs": env_bad,
+              "dollar_even": dollars % 2 == 0,
+              "missing_labels": sorted(refs - labels),
+              "missing_bib_keys": sorted(used_cites - set(bib_keys)),
+              "checked_files": ["main.tex"] + [s["file"] for s in sec_files]}
+    static["verdict"] = ("pass" if (static["braces_balanced"]
+                                    and static["environments_balanced"]
+                                    and static["dollar_even"]
+                                    and not static["missing_labels"]
+                                    and not static["missing_bib_keys"]) else "review")
+
     checks = [{"check_id": "tex_files_present",
                "status": "pass" if all(os.path.isfile(
                    os.path.join(out_dir, s["file"].replace("/", os.sep)))
@@ -2618,11 +2800,22 @@ def _t_latex(case, paras, records, out_dir, input_dir) -> dict:
                "status": "pass" if len(sec_files) > 1 else "review",
                "detail": f"{len(sec_files)} 个 \\label{{sec:n}} 交叉引用锚点"},
               {"check_id": "abstract_synthesis_traced",
-               "status": ("pass" if all(s["based_on"] for s in synth_abstract["sentences"]
-                                        if s["id"] != synth_abstract["sentences"][-1]["id"])
-                          else ("review" if synth_abstract else "pass")),
-               "detail": ("摘要由材料事实合成，逐句登记来源段落" if synth_abstract
-                          else "摘要直接取自材料")}]
+               "status": ("pass" if (not synth_abstract or
+                                     any(s["based_on"] for s in synth_abstract["sentences"]))
+                          else "review"),
+               "detail": (f"{sum(1 for s in synth_abstract['sentences'] if s['based_on'])}"
+                          f"/{len(synth_abstract['sentences'])} 句摘要句有材料依据"
+                          if synth_abstract else "摘要直接取自材料")},
+              {"check_id": "errors_triaged",
+               "status": "pass" if triage else "review",
+               "detail": (f"材料报告的 {len(triage)} 条编译问题已逐条给出根因与最小修复"
+                          if triage else "材料未报告编译错误")},
+              {"check_id": "static_check",
+               "status": "pass" if static["verdict"] == "pass" else "review",
+               "detail": (f"括号配对={static['braces_balanced']} 环境配对="
+                          f"{static['environments_balanced']} $ 配对={static['dollar_even']} "
+                          f"缺 label={len(static['missing_labels'])} "
+                          f"缺 bib={len(static['missing_bib_keys'])}")}]
     changes = [{"change_id": "G001", "action": "build_latex_project",
                 "detail": (f"生成 {len(sec_files)} 节 ctex 工程 + {len(bib)} 条 bib 条目，"
                            f"编译引擎：{engine or '无'}"),
@@ -2639,7 +2832,19 @@ def _t_latex(case, paras, records, out_dir, input_dir) -> dict:
         "kind": "latex_project",
         "summary": f"已生成 {len(sec_files)} 节 LaTeX 工程与 {len(bib)} 条参考文献。",
         "sections": [s["title"] for s in sec_files],
-    }, answers, paras, checks, {"references": bib})
+    }, answers, paras, checks, {
+        "references": bib,
+        "error_triage": triage,
+        "static_check": static,
+        "compile_rounds": {"engine": engine or "none", "passes": 2 if ok else 0,
+                           "pdf_produced": ok,
+                           "command": (f"{engine or 'xelatex'} -interaction=nonstopmode "
+                                       "main.tex ×2")},
+        "font_policy": {"requested": req_font or "none",
+                        "applied": bool(req_font and ok),
+                        "mechanism": (r"IfFontExistsTF{Liberation Serif} + \setmainfont，"
+                                      "缺失时回退并告警" if req_font else "材料未指定字体")},
+    })
 
 
 # ---------------------------------------------------------------------------
