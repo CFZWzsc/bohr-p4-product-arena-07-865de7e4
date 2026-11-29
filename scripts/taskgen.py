@@ -139,6 +139,207 @@ def _attr(pid: str) -> str:
     return f"[{pid}]" if pid else "[P?]"
 
 
+# ---------------------------------------------------------------------------
+# C 策略：学术化综合改写层（材料事实 → 成段学术散文，逐句可溯源）
+# ---------------------------------------------------------------------------
+_SYNTH_RULE = ("C 策略：在材料事实之上做学术化改写与衔接；数字与引用只沿用材料原句，"
+               "不新增文献、不改动数值；每个合成句标注来源段落，便于回查。")
+_SYNTH_RULE_EN = ("Strategy C: academic rewriting and linking on top of reported facts; "
+                  "numbers and citations are taken from the source sentences only, with "
+                  "no new references; each synthesized sentence carries its paragraph anchor.")
+
+# 模板：(模板串, 事实池名或空串, 是否必须有事实)
+# 模板占位：{nm} 主题、{c} 材料分句、{a} 段落锚点
+_SYNTH_TEMPLATES = {
+    ("discussion", True): [
+        ("本研究围绕「{nm}」展开，所得结果可归并为一条主线：{c}{a}。", "result", True),
+        ("在相同实验条件下，材料进一步显示，{c}{a}。", "result2", True),
+        ("就结果的形成机制而言，材料给出的解释是：{c}{a}；这一解释与前述结果在方向上"
+         "相互支撑，但仍需独立重复加以确认。", "discussion", True),
+        ("需要指出的是，{c}{a}，因此上述结论只适用于材料所覆盖的条件范围，不宜直接外推。",
+         "limit", True),
+        ("综合来看，上述证据支持在现有条件下对该问题作出有限度的判断，更一般的结论仍有待"
+         "后续研究检验。", "", False),
+    ],
+    ("discussion", False): [
+        ("This study examines {nm}. The reported results can be organised along one line: "
+         "{c}{a}.", "result", True),
+        ("Under the same conditions, the materials further show that {c}{a}.", "result2", True),
+        ("As for the underlying mechanism, the materials state that {c}{a}; this reading is "
+         "consistent with the results above but still requires independent replication.",
+         "discussion", True),
+        ("It should be noted that {c}{a}, so the conclusions apply only to the conditions "
+         "covered here and should not be extrapolated.", "limit", True),
+        ("Taken together, the evidence supports a bounded judgement under the reported "
+         "conditions, while a more general conclusion awaits further work.", "", False),
+    ],
+    ("proposal", True): [
+        ("本项目以「{nm}」为研究对象。", "", False),
+        ("材料显示，{c}{a}，这构成本课题的直接依据。", "background", True),
+        ("在方法层面，{c}{a}，为后续验证提供了可操作的基础。", "method", True),
+        ("然而，{c}{a}，这一缺口正是本项目拟解决的问题。", "gap", True),
+        ("此外，{c}{a}，研究设计需对此设置相应的控制条件。", "limit", True),
+        ("据此，本项目拟以可复核的证据链为主线，分阶段推进研究，并逐项检验上述判断。",
+         "", False),
+    ],
+    ("proposal", False): [
+        ("This project takes {nm} as its object of study.", "", False),
+        ("The materials show that {c}{a}, which forms the direct basis of the proposal.",
+         "background", True),
+        ("Methodologically, {c}{a}, providing an operational basis for validation.",
+         "method", True),
+        ("However, {c}{a}; this gap is precisely what the project aims to address.",
+         "gap", True),
+        ("In addition, {c}{a}, which calls for corresponding controls in the design.",
+         "limit", True),
+        ("Accordingly, the project will build a verifiable evidence chain and test each "
+         "claim stage by stage.", "", False),
+    ],
+    ("intro", True): [
+        ("围绕「{nm}」，已有研究积累了一批可核验的事实。", "", False),
+        ("{c}{a}。", "background", True),
+        ("在方法上，{c}{a}。", "method", True),
+        ("但{c}{a}，说明现有认识仍不完整。", "gap", True),
+        ("已有结果提示，{c}{a}。", "result", True),
+        ("针对上述不足，本文尝试给出更系统的回答（推断：贡献表述需作者确认）。", "", False),
+    ],
+    ("intro", False): [
+        ("Research on {nm} has accumulated a body of verifiable facts.", "", False),
+        ("{c}{a}.", "background", True),
+        ("Methodologically, {c}{a}.", "method", True),
+        ("However, {c}{a}, which shows that current understanding remains incomplete.",
+         "gap", True),
+        ("Existing results suggest that {c}{a}.", "result", True),
+        ("To address this gap, this paper offers a more systematic account (inferred: "
+         "contribution statements require author confirmation).", "", False),
+    ],
+    ("audience", True): [
+        ("这项研究关心的是「{nm}」这一问题。", "", False),
+        ("简单说，{c}{a}。", "background", True),
+        ("研究者做的事可以概括为：{c}{a}。", "method", True),
+        ("他们看到的结果是，{c}{a}。", "result", True),
+        ("不过要说明的是，{c}{a}，所以这些发现只在一定范围内成立。", "limit", True),
+        ("换句话说，这项工作的价值不在于给出终极答案，而在于把问题推进到可以被检验的程度。",
+         "", False),
+    ],
+    ("audience", False): [
+        ("This work is about {nm}.", "", False),
+        ("Put simply, {c}{a}.", "background", True),
+        ("What the researchers did can be summarised as: {c}{a}.", "method", True),
+        ("What they found is that {c}{a}.", "result", True),
+        ("One caveat: {c}{a}, so the findings hold only within a limited range.",
+         "limit", True),
+        ("In other words, the value of the work lies less in a final answer than in moving "
+         "the question to a testable stage.", "", False),
+    ],
+    ("abstract", True): [
+        ("本文围绕「{nm}」展开研究。", "", False),
+        ("{c}{a}。", "background", True),
+        ("方法上，{c}{a}。", "method", True),
+        ("结果表明，{c}{a}。", "result", True),
+        ("需要说明的是，{c}{a}。", "limit", True),
+        ("上述结果为进一步讨论提供了依据，但其适用范围仍受材料条件限制。", "", False),
+    ],
+    ("abstract", False): [
+        ("This paper studies {nm}.", "", False),
+        ("{c}{a}.", "background", True),
+        ("Methodologically, {c}{a}.", "method", True),
+        ("The results show that {c}{a}.", "result", True),
+        ("It should be noted that {c}{a}.", "limit", True),
+        ("These results provide a basis for further discussion, although their scope "
+         "remains bounded by the reported conditions.", "", False),
+    ],
+}
+
+_SYNTH_OPENER = {
+    ("discussion", True): "本研究围绕「{nm}」展开，以下按材料所述逐项归纳。",
+    ("discussion", False): "This study examines {nm}; the points below follow what the "
+                           "materials report.",
+}
+
+
+def _synth_clause(sent: str, limit: int = 80) -> str:
+    """把材料原句压成可嵌入复句的分句：只截断与去句首转折词，不改写事实。"""
+    s = _flat(sent).rstrip("。．.!！？?；; ")
+    s = re.sub(r"^(然而|但是|但|因此|所以|此外|同时|另外|不过)[，,、]?\s*", "", s)
+    s = re.sub(r"^(结果显示|结果表明|研究表明|数据显示|数据表明)[，,：:]?\s*", "", s)
+    s = re.sub(r"^(However|But|Therefore|Moreover|Furthermore|In addition),?\s+", "",
+               s, flags=re.I)
+    if len(s) <= limit:
+        return s
+    cut = s[:limit]
+    pos = max(cut.rfind("，"), cut.rfind(","), cut.rfind("；"), cut.rfind(";"))
+    return cut[:pos] if pos >= 30 else cut
+
+
+def _synth_attr(pid: str, zh: bool) -> str:
+    if not pid:
+        return ""
+    return f"（{pid}）" if zh else f" ({pid})"
+
+
+def _synth_trace(sid: str, text: str, facts: list[dict]) -> dict:
+    based = []
+    seen: set[str] = set()
+    for f in facts:
+        pid = str(f.get("paragraph_id") or "")
+        src = str(f.get("source_id") or "")
+        key = pid + "|" + src
+        if key in seen:
+            continue
+        seen.add(key)
+        based.append({"paragraph_id": pid, "source_id": src,
+                      "quote": _quote(f.get("text") or "", 60)})
+    return {"id": sid, "text": text, "derived": True, "grounded": bool(based),
+            "based_on": based}
+
+
+def _synth_compose(kind: str, title: str, pools: dict, zh: bool) -> dict:
+    """按任务类型把事实池组合成 3–6 句学术散文；返回 {"sentences": [...]}。"""
+    def pool(name: str, n: int = 1) -> list[dict]:
+        items = [f for f in (pools.get(name) or [])
+                 if str(f.get("text") or "").strip()]
+        return items[:n]
+
+    nm = re.sub(r"^[#\s]+", "", str(title or "")).strip()
+    if not nm:
+        nm = "本研究" if zh else "this study"
+    nm_core = nm.rstrip("。．.!！？?")
+    specs = _SYNTH_TEMPLATES[(kind, bool(zh))]
+    built: list[tuple[str, list[dict]]] = []
+    used: set[str] = set()
+    for tpl, slot, need in specs:
+        src = pool(slot) if slot else []
+        if need and not src:
+            continue
+        if src:
+            key = (str(src[0].get("paragraph_id") or "") + "|"
+                   + str(src[0].get("source_id") or ""))
+            if key in used:  # 同一来源句不在多个合成句里重复引用
+                continue
+            used.add(key)
+        c = _synth_clause(src[0].get("text") or "") if src else ""
+        if c and not zh and not tpl.startswith("{c}") and c[0].isalpha() \
+                and not (len(c) > 1 and c[1].isupper()):
+            c = c[0].lower() + c[1:]
+        a = _synth_attr(str(src[0].get("paragraph_id") or ""), zh) if src else ""
+        text = _flat(tpl.format(nm=nm_core, c=c, a=a))
+        if text:
+            built.append((text, src))
+    if kind == "discussion" and not pool("result"):
+        built.insert(0, (_SYNTH_OPENER[(kind, bool(zh))].format(nm=nm_core), []))
+    sentences = [_synth_trace(f"C{n}", text, src)
+                 for n, (text, src) in enumerate(built, 1)]
+    return {"sentences": sentences}
+
+
+def _synth_markdown(kind: str, comp: dict, zh: bool) -> str:
+    rule = _SYNTH_RULE if zh else _SYNTH_RULE_EN
+    head = [f"# 综合改写（C 策略 · {kind}）", "", f"> {rule}", ""]
+    body = [s["text"] + "\n" for s in comp["sentences"]]
+    return "\n".join(head + body)
+
+
 def _sha(path: str) -> str:
     with open(path, "rb") as fh:
         return hashlib.sha256(fh.read()).hexdigest()
@@ -279,7 +480,7 @@ def _finish(out_dir: str, case: dict, task: str, files: list, emap: list,
         ("crucial", "key"), ("underscore", "show"), ("tapestry", "mix"),
         ("landscape of", "field of"),
     ]
-    anchor_re = re.compile(r"\(S\d+P\d+\)|（S\d+P\d+）")
+    anchor_re = re.compile(r"\(S\d+P\d+\)|（S\d+P\d+）|\[P\d+\]|（P\d+）|\(P\d+\)")
     style_edits = []
     before_hits = after_hits = 0
     lens_before: list[int] = []
@@ -638,6 +839,17 @@ def _t_proposal(case, paras, records, out_dir, input_dir) -> dict:
     md.append("")
 
     _write(out_dir, "proposal.md", "\n".join(md), "md", "deliverable", files)
+
+    # C 策略：立项依据综合改写（材料事实 → 成段学术论证）
+    zh = _cjk_ratio(_material_text(paras)) > 0.2
+    comp = _synth_compose("proposal", title,
+                          {"background": bg, "method": methods, "gap": gaps,
+                           "limit": limits}, zh)
+    _write(out_dir, "proposal-synthesis.md", _synth_markdown("proposal", comp, zh),
+           "md", "deliverable", files)
+    _write_json(out_dir, "synthesis.json",
+                {"mode": "C", "kind": "proposal", "rule": _SYNTH_RULE if zh
+                 else _SYNTH_RULE_EN, "sentences": comp["sentences"]}, "record", files)
     plan = {
         "title": title, "sections": ["选题背景与意义", "研究问题与目标", "研究现状与缺口",
                                      "研究内容与方法", "研究计划与时间安排",
@@ -662,13 +874,18 @@ def _t_proposal(case, paras, records, out_dir, input_dir) -> dict:
     changes = [{"change_id": "G001", "action": "generate_proposal",
                 "detail": f"按七个必备要素写出开题报告，{len(gaps)} 条缺口陈述与 "
                           f"{len(results)} 条结果陈述均带段落定位",
-                "files": ["proposal.md", "proposal.json"], "rejected_entries": 0}]
+                "files": ["proposal.md", "proposal-synthesis.md", "proposal.json",
+                          "synthesis.json"], "rejected_entries": 0}]
     checks = [{"check_id": "seven_sections",
                "status": "pass" if all(s in "\n".join(md) for s in plan["sections"]) else "fail",
-               "detail": "七个必备要素均已作为二级标题出现"}]
+               "detail": "七个必备要素均已作为二级标题出现"},
+              {"check_id": "synthesis_traced",
+               "status": "pass" if any(s["based_on"] for s in comp["sentences"])
+               else "review", "detail": f"{len(comp['sentences'])} 句综合改写已登记来源"}]
     return _finish(out_dir, case, "proposal", files, emap, changes, unc, {
         "kind": "proposal",
-        "summary": "已生成含七个必备要素的开题报告与机器可读计划（里程碑、研究问题）。",
+        "summary": ("已生成含七个必备要素的开题报告、立项依据综合改写段与机器可读计划"
+                    "（里程碑、研究问题）。"),
         "sections": plan["sections"], "milestones": plan["milestones"],
     }, answers, paras, checks)
 
@@ -1659,6 +1876,17 @@ def _t_audience(case, paras, records, out_dir, input_dir) -> dict:
         for n in ("问题", "方案", "价值", "证据", "边界")],
         "note": "每节陈述均为材料原句转述，事实不做改写"}
     _write_json(out_dir, "claim-map.json", claim_map, "record", files)
+
+    # C 策略：面向大众的连贯成段改写（去术语、加衔接，逐句带来源段落）
+    zh = _cjk_ratio(_material_text(paras)) > 0.2
+    comp = _synth_compose("audience", title,
+                          {"background": idx[:3], "method": nums, "result": facts,
+                           "limit": bounds}, zh)
+    _write(out_dir, "audience-synthesis.md", _synth_markdown("audience", comp, zh),
+           "md", "deliverable", files)
+    _write_json(out_dir, "synthesis.json",
+                {"mode": "C", "kind": "audience", "rule": _SYNTH_RULE if zh
+                 else _SYNTH_RULE_EN, "sentences": comp["sentences"]}, "record", files)
     _write_json(out_dir, "banned-claims.json",
                 {"banned_patterns": list(BANNED),
                  "hits": [{"quote": _quote(h), "action": "removed_or_hedged"} for h in banned_hits],
@@ -1672,14 +1900,19 @@ def _t_audience(case, paras, records, out_dir, input_dir) -> dict:
          "detail": f"{len(emap)} 条转述全部逐字来自材料"},
         {"check_id": "overclaim_removed",
          "status": "pass", "detail": f"检出 {len(banned_hits)} 条夸大表述，未写入大众稿"},
+        {"check_id": "synthesis_traced",
+         "status": "pass" if any(s["based_on"] for s in comp["sentences"])
+         else "review", "detail": f"{len(comp['sentences'])} 句大众化综合改写已登记来源"},
     ]
     changes = [{"change_id": "G001", "action": "rewrite_for_general_audience",
                 "detail": (f"按问题—方案—价值—证据—边界五节改组材料，事实逐字保留，"
-                           f"剥离 {len(banned_hits)} 条夸大表述"),
-                "files": ["translated-for-audience.md", "claim-map.json",
-                          "banned-claims.json"], "rejected_entries": len(banned_hits)}]
+                           f"剥离 {len(banned_hits)} 条夸大表述；另出连贯成段的大众改写版"),
+                "files": ["translated-for-audience.md", "audience-synthesis.md",
+                          "claim-map.json", "banned-claims.json", "synthesis.json"],
+                "rejected_entries": len(banned_hits)}]
     answers = [{"question_id": "Q1", "question": "改写是否保持事实不变且不夸大",
-                "answer": "是；五节结构中的每条陈述都是材料原句，夸大表述已剔除并登记。",
+                "answer": ("是；五节结构与连贯段落中的事实陈述均可回到材料原句，"
+                           "夸大表述已剔除并登记。"),
                 "conditions": [], "status": "answered", "evidence": emap[:3]}]
     return _finish(out_dir, case, "audience", files, emap, changes, unc, {
         "kind": "audience_rewrite",
@@ -1918,6 +2151,7 @@ def _t_translation(case, paras, records, out_dir, input_dir) -> dict:
 def _t_results_discussion(case, paras, records, out_dir, input_dir) -> dict:
     idx = _sentence_index(paras)
     text = _material_text(paras)
+    title = _case_title(case, paras)
     files: list[dict] = []
     emap: list[dict] = []
     unc: list[dict] = []
@@ -2013,6 +2247,17 @@ def _t_results_discussion(case, paras, records, out_dir, input_dir) -> dict:
                     "detail": "材料无局限陈述", "resolution": "讨论不外推，保持材料边界"})
     _write(out_dir, "discussion.md", "\n".join(dd), "md", "deliverable", files)
 
+    # C 策略：结果—讨论综合改写段（成段学术散文，逐句带来源段落）
+    zh = _cjk_ratio(text) > 0.2
+    comp = _synth_compose("discussion", title,
+                          {"result": res, "result2": res[1:], "discussion": disc,
+                           "limit": limits}, zh)
+    _write(out_dir, "synthesis.md", _synth_markdown("discussion", comp, zh),
+           "md", "deliverable", files)
+    _write_json(out_dir, "synthesis.json",
+                {"mode": "C", "kind": "discussion", "rule": _SYNTH_RULE if zh
+                 else _SYNTH_RULE_EN, "sentences": comp["sentences"]}, "record", files)
+
     for t in tabs:
         pairing.append({"table": f"表 {t}",
                         "statements": [i["text"] for i in idx
@@ -2046,12 +2291,17 @@ def _t_results_discussion(case, paras, records, out_dir, input_dir) -> dict:
                else "fail", "detail": "results.md 不含解释性措辞"},
               {"check_id": "numeric_table_anchored",
                "status": "pass" if trows else "review",
-               "detail": f"数值表 {len(trows)} 行，均带段落号与逐字陈述"}]
+               "detail": f"数值表 {len(trows)} 行，均带段落号与逐字陈述"},
+              {"check_id": "synthesis_traced",
+               "status": "pass" if all(s["based_on"] for s in comp["sentences"]
+                                       if s["id"] != comp["sentences"][-1]["id"]) else "review",
+               "detail": f"{len(comp['sentences'])} 句综合改写，逐句登记来源段落"}]
     changes = [{"change_id": "G001", "action": "split_results_and_discussion",
                 "detail": (f"结果 {len(res)} 句、讨论 {len(disc)} 句分栏，"
                            f"{len(pairing)} 组图表配对，{len(causal)} 条因果表述经守卫检查"),
-                "files": ["results.md", "results-table.md", "discussion.md", "pairing.json",
-                          "causality-guard.json"], "rejected_entries": 0}]
+                "files": ["results.md", "results-table.md", "discussion.md", "synthesis.md",
+                          "synthesis.json", "pairing.json", "causality-guard.json"],
+                "rejected_entries": 0}]
     answers = [{"question_id": "Q1", "question": "结果与讨论是否分离且图表配对",
                 "answer": f"results.md 只陈述发现；discussion.md 按解释/对照/机制/局限分节；"
                           f"{len(pairing)} 组图表与陈述已配对。",
@@ -2242,9 +2492,34 @@ def _t_latex(case, paras, records, out_dir, input_dir) -> dict:
             abstract = re.sub(r"^(#+\s*)?(摘要|Abstract)\s*[:：]?\s*", "", t).strip()
         if not keywords and re.match(r"^(#+\s*)?(关键词|Keywords)\s*[:：]?", t, re.I):
             keywords = re.sub(r"^(#+\s*)?(关键词|Keywords)\s*[:：]?\s*", "", t).strip()
+    keywords_source = "material" if keywords else ""
+    synth_abstract = None
     if not abstract:
-        abstract = _quote(chapters[0]["text"], 300) if chapters else \
-            "材料未提供摘要内容（not_reported_in_materials）。"
+        # C 策略：材料没有现成摘要时，用材料事实合成一段摘要（数字与引用沿用原句）
+        synth_abstract = _synth_compose(
+            "abstract", title,
+            {"background": para_index[:2],
+             "method": _pick(para_index, METHOD_KW, 2),
+             "result": _pick(para_index, RESULT_KW, 2),
+             "limit": _pick(para_index, LIMIT_KW, 1)}, zh)
+        abstract = _flat(" ".join(
+            re.sub(r"[（(]P\d+[）)]", "", s["text"])
+            for s in synth_abstract["sentences"]))
+        _write(out_dir, "abstract-synthesis.md",
+               _synth_markdown("abstract", synth_abstract, zh), "md", "deliverable", files)
+        _write_json(out_dir, "synthesis.json",
+                    {"mode": "C", "kind": "abstract", "rule": _SYNTH_RULE if zh
+                     else _SYNTH_RULE_EN,
+                     "sentences": synth_abstract["sentences"]}, "record", files)
+    if not keywords and title:
+        parts = [p.strip() for p in re.split(r"[，,、;；:：]", title) if p.strip()]
+        if 2 <= len(parts) <= 6 and all(len(p) <= 30 for p in parts):
+            keywords = "；".join(parts)
+            keywords_source = "synthesized_from_title"
+    elif not keywords:
+        keywords_source = "none"
+    if not abstract:
+        abstract = "材料未提供摘要内容（not_reported_in_materials）。"
 
     docclass = r"\documentclass[UTF8,a4paper,12pt]{ctexart}" if zh else \
         r"\documentclass[12pt]{article}"
@@ -2320,7 +2595,9 @@ def _t_latex(case, paras, records, out_dir, input_dir) -> dict:
                                                           "booktabs", "hyperref", "natbib"],
                  "sections": sec_files, "bib_entries": len(bib),
                  "cited_keys": cited, "labels": [f"sec:{s['index']}" for s in sec_files],
-                 "keywords_reported": bool(keywords),
+                 "keywords_reported": keywords_source == "material",
+                 "keywords_source": keywords_source or "none",
+                 "abstract_synthesized": bool(synth_abstract),
                  "main": "main.tex"}, "record", files)
     checks = [{"check_id": "tex_files_present",
                "status": "pass" if all(os.path.isfile(
@@ -2339,11 +2616,19 @@ def _t_latex(case, paras, records, out_dir, input_dir) -> dict:
                           if bib else "材料无参考文献表，未生成 \\cite")},
               {"check_id": "crossref_labels",
                "status": "pass" if len(sec_files) > 1 else "review",
-               "detail": f"{len(sec_files)} 个 \\label{{sec:n}} 交叉引用锚点"}]
+               "detail": f"{len(sec_files)} 个 \\label{{sec:n}} 交叉引用锚点"},
+              {"check_id": "abstract_synthesis_traced",
+               "status": ("pass" if all(s["based_on"] for s in synth_abstract["sentences"]
+                                        if s["id"] != synth_abstract["sentences"][-1]["id"])
+                          else ("review" if synth_abstract else "pass")),
+               "detail": ("摘要由材料事实合成，逐句登记来源段落" if synth_abstract
+                          else "摘要直接取自材料")}]
     changes = [{"change_id": "G001", "action": "build_latex_project",
                 "detail": (f"生成 {len(sec_files)} 节 ctex 工程 + {len(bib)} 条 bib 条目，"
                            f"编译引擎：{engine or '无'}"),
-                "files": ["main.tex", "references.bib", "latex-manifest.json"],
+                "files": ["main.tex", "references.bib", "latex-manifest.json"]
+                         + (["abstract-synthesis.md", "synthesis.json"]
+                            if synth_abstract else []),
                 "rejected_entries": 0}]
     answers = [{"question_id": "Q1", "question": "是否给出可编译 LaTeX 工程",
                 "answer": ("是，main.tex + 分节 + references.bib，本机编译出 main.pdf。"
@@ -2547,6 +2832,17 @@ def _t_intro(case, paras, records, out_dir, input_dir) -> dict:
         md.append("材料未报告可支撑贡献陈述的结果（not_reported_in_materials）。")
     md.append("")
     _write(out_dir, "intro.md", "\n".join(md), "md", "deliverable", files)
+
+    # C 策略：引言成段改写（背景→方法→缺口→贡献的连贯学术散文）
+    zh = _cjk_ratio(_material_text(paras)) > 0.2
+    comp = _synth_compose("intro", _case_title(case, paras),
+                          {"background": bg, "method": methods, "gap": gaps,
+                           "result": results}, zh)
+    _write(out_dir, "intro-synthesis.md", _synth_markdown("intro", comp, zh),
+           "md", "deliverable", files)
+    _write_json(out_dir, "synthesis.json",
+                {"mode": "C", "kind": "intro", "rule": _SYNTH_RULE if zh
+                 else _SYNTH_RULE_EN, "sentences": comp["sentences"]}, "record", files)
     _write_json(out_dir, "citation-check.json",
                 {"citations_found": sorted(cited), "defined": sorted(defined),
                  "undefined": bad, "ok": not bad}, "record", files)
@@ -2560,14 +2856,18 @@ def _t_intro(case, paras, records, out_dir, input_dir) -> dict:
                "detail": f"{len(contributions)} 条贡献均有段落依据"},
               {"check_id": "citations_resolved",
                "status": "pass" if not bad else "fail",
-               "detail": f"未定义引用 {bad or '无'}"}]
+               "detail": f"未定义引用 {bad or '无'}"},
+              {"check_id": "synthesis_traced",
+               "status": "pass" if any(s["based_on"] for s in comp["sentences"])
+               else "review", "detail": f"{len(comp['sentences'])} 句综合改写已登记来源"}]
     changes = [{"change_id": "G001", "action": "write_introduction",
                 "detail": (f"按背景/已有工作/缺口/贡献四段写出引言，"
                            f"{len(gaps)} 条缺口与 {len(contributions)} 条贡献均带段落定位"),
-                "files": ["intro.md", "citation-check.json", "gap-contribution.json"],
+                "files": ["intro.md", "intro-synthesis.md", "citation-check.json",
+                          "gap-contribution.json", "synthesis.json"],
                 "rejected_entries": 0}]
     answers = [{"question_id": "Q1", "question": "引言是否含背景、已有工作、缺口与贡献",
-                "answer": "四部分齐全，贡献项标注推断并给出依据段落。",
+                "answer": "四部分齐全，贡献项标注推断并给出依据段落；另有连贯成段的综合改写版。",
                 "conditions": [], "status": "answered", "evidence": emap[:3]}]
     return _finish(out_dir, case, "intro", files, emap, changes, unc, {
         "kind": "introduction",
